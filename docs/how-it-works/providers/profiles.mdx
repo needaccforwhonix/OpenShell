@@ -766,7 +766,7 @@ The refresh attaches to the primary credential (`access_key_id`). Each reference
 
 ### Dynamic Token Grants
 
-`token_grant` belongs to one credential declaration. When a sandbox with the provider attached sends HTTP traffic to a matching profile endpoint, the supervisor resolves the dynamic credentials, caches each returned access token separately, and injects them before forwarding the request upstream. Use `auth_style: bearer` to inject `Authorization: Bearer <token>`, or `auth_style: header` with `header_name` to inject the raw access token into a custom header.
+`token_grant` belongs to one credential declaration. When a sandbox with the provider attached sends HTTP traffic to a matching profile endpoint, OpenShell resolves the dynamic credentials and caches each returned access token separately. The supervisor injects them before forwarding the request upstream. Use `auth_style: bearer` to inject `Authorization: Bearer <token>`, or `auth_style: header` with `header_name` to inject the raw access token into a custom header.
 
 Declare multiple credentials with different destination headers when one request needs independently issued tokens. Each credential keeps its own token endpoint, audience, scopes, and cache lifetime. For example, this profile sends a service bearer token and a separate workload token on the same inspected request:
 
@@ -814,7 +814,7 @@ Upgrade the gateway before the supervisor: inspected requests with a matching to
 
 Later requests use the latest installed provider credentials. If provider state or policy changes while a grant is being obtained, the supervisor rejects the request before sending it upstream. Reconnect and retry after the new configuration is ready. A token-service failure also closes the request without forwarding it; a later connection can retry the grant.
 
-OpenShell supports two dynamic grant types:
+OpenShell supports two dynamic grant types. The table describes direct exchange by a dedicated supervisor. In the gateway-mediated modes described after the field table, the gateway makes the same OAuth requests.
 
 | Grant type | Behavior |
 |---|---|
@@ -851,20 +851,26 @@ Token grant fields:
 | `grant_type` | No | `client_credentials` or `token_exchange`. Defaults to `client_credentials` for backward compatibility. |
 | `token_endpoint` | Yes | OAuth2 token endpoint that accepts a SPIFFE JWT-SVID client assertion. Use `https://` unless the endpoint is loopback or a Kubernetes service DNS name such as `token-issuer.default.svc.cluster.local`. |
 | `audience` | No | Resource audience requested from the token service. For `token_exchange`, this is the final exchange audience; the gateway intermediate exchange always uses the verified supervisor SVID subject as its audience. |
-| `jwt_svid_audience` | No | Audience used when requesting the JWT-SVID. When omitted, OpenShell derives an issuer-style audience from Keycloak token endpoint paths or falls back to the full token endpoint URL. |
+| `jwt_svid_audience` | No | Audience used when requesting the JWT-SVID. When omitted, OpenShell derives an issuer-style audience from Keycloak token endpoint paths or falls back to the full token endpoint URL. For RFC 7523 client authentication, set it to the authorization server's exact issuer identifier, as required by [RFC 10070 Section 4](https://www.rfc-editor.org/rfc/rfc10070.html#section-4). |
 | `client_assertion_type` | No | OAuth2 `client_assertion_type` form value. Defaults to RFC 7523 `urn:ietf:params:oauth:client-assertion-type:jwt-bearer`. Set `urn:ietf:params:oauth:client-assertion-type:jwt-spiffe` when the token issuer expects the SPIFFE assertion type. |
 | `scopes` | No | OAuth2 scopes sent as a space-separated `scope` parameter. |
-| `cache_ttl` | No | Protobuf-duration cache override, such as `300s`. Omission uses the token response expiry; `0s` disables caching. Shared supervisor grants require a positive override to be at least `1s` and cap it at the issuer and identity expiries. The legacy `cache_ttl_seconds` input remains accepted. |
+| `cache_ttl` | No | Protobuf-duration cache override, such as `300s`. Omission uses the token response expiry; `0s` disables caching. Gateway-mediated grants cap the override at the issuer and identity expiries. Shared supervisor grants require a positive override to be at least `1s`. With `spiffe_workload_identity`, a positive override below `1s` disables caching. The legacy `cache_ttl_seconds` input remains accepted. |
 | `requested_token_type` | No | RFC 8693 `requested_token_type` sent during token exchange. Defaults to `urn:ietf:params:oauth:token-type:access_token`. |
 | `subject_token` | Required for `token_exchange` | Subject-token source used for the gateway-brokered intermediate exchange. Phase one supports `source: provider_credential`, where `credential` names another credential declared in the same profile. That referenced credential is broker-only and cannot declare workload injection metadata such as env vars, static placement, refresh, or token grant metadata. |
 | `subject_token.subject_token_type` | No | RFC 8693 `subject_token_type` for the stored subject token. Defaults to `urn:ietf:params:oauth:token-type:access_token`. |
 | `audience_overrides` | No | Endpoint-specific final-exchange `audience` and `scopes` overrides selected by host, port, and path. These overrides do not affect the gateway intermediate exchange. |
 
-Dedicated supervisors use a local SPIFFE Workload API socket for the exchanges above. Shared supervisors use the gateway's [SPIFFE Broker API integration](/how-it-works/gateways/configuration#sandbox-identity-through-the-spiffe-broker-api): the gateway obtains the stable sandbox JWT-SVID and performs both exchanges, then returns only the final access token. The intermediate audience is the stable sandbox SPIFFE ID. Only the gateway mounts the Workload API socket, including for its own JWT-SVID in `token_exchange`.
+Dedicated supervisors use a local SPIFFE Workload API socket for the exchanges above.
+
+With [`spiffe_workload_identity`](/how-it-works/gateways/configuration#sandbox-identity-through-the-workload-api), the gateway makes the OAuth requests for dedicated supervisors on Docker, Podman, and MicroVM. The supervisor fetches two JWT-SVIDs from its Workload API socket, one for the sandbox's stable SPIFFE ID and one for the SPIFFE ID of its current launch, and sends both with each request. The gateway verifies both, performs the exchanges with the stable JWT-SVID, and returns only the final access token. The supervisor reuses a pair for up to five seconds, unless the issuer adds a JWT ID (`jti`) to either JWT-SVID.
+
+Shared supervisors use the gateway's [SPIFFE Broker API integration](/how-it-works/gateways/configuration#sandbox-identity-through-the-spiffe-broker-api): the gateway obtains the stable sandbox JWT-SVID and performs both exchanges, then returns only the final access token. Only the gateway mounts the Workload API socket, including for its own JWT-SVID in `token_exchange`.
+
+In both gateway-mediated modes, the intermediate audience is the stable sandbox SPIFFE ID.
 
 Token grants apply to HTTP traffic that the proxy can inspect. Token-grant profiles reject endpoints with `protocol: sql` or `tls: skip`, including when `allow_uninspected_credentials` is enabled, because those modes cannot inject the required HTTP credential. The token service must return a token value that is safe for HTTP header placement; malformed values are rejected before caching or header injection.
 
-The gateway authorizes the sandbox session and provider attachment on every request. In the dedicated path it also verifies the supervisor JWT-SVID issuer, audience, signature, and SPIFFE trust domain. In the shared path it resolves the configured credential itself and rechecks authorization before returning even a cached token.
+The gateway authorizes the sandbox session and provider attachment on every request. In the direct path it also verifies the supervisor JWT-SVID issuer, audience, signature, and SPIFFE trust domain. In the gateway-mediated modes it resolves the configured credential itself and rechecks authorization before returning even a cached token. With `spiffe_workload_identity` it also verifies both JWT-SVIDs on every request, including one that a cached token answers.
 
 ### Token Grant Failures
 

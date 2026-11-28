@@ -2409,6 +2409,15 @@ pub struct ComputeDriverBuildContext<'a> {
 }
 
 impl ComputeDriverBuildContext<'_> {
+    /// Whether the gateway requires launch-attested provider identities.
+    #[must_use]
+    pub fn requires_provider_workload_identity(&self) -> bool {
+        self.config
+            .driver_startup
+            .file
+            .is_some_and(|file| file.openshell.gateway.spiffe_workload_identity.is_some())
+    }
+
     /// The gateway's budget for preparing images, which includes the images
     /// a driver pulls while it is constructed.
     #[must_use]
@@ -3335,6 +3344,35 @@ mod tests {
                 offered
             );
             assert!(shared.get().is_some());
+        }
+    }
+
+    #[test]
+    fn provider_workload_identity_is_required_only_when_its_table_is_set() {
+        let config = Config::new(None);
+        let (_shutdown, shutdown_rx) = watch::channel(false);
+        let enabled: super::config_file::ConfigFile = toml::from_str(
+            "[openshell]\nversion = 2\n[openshell.gateway.spiffe_workload_identity]\nspiffe_id_prefix = 'spiffe://example.org/openshell'\nworkload_api_socket_path = '/run/spire/agent.sock'\n",
+        )
+        .unwrap();
+        for (file, required) in [(None, false), (Some(&enabled), true)] {
+            let context = super::ComputeDriverBuildContext {
+                config: super::ComputeDriverConfigContext {
+                    driver_name: "docker",
+                    gateway_name: "test",
+                    gateway_bind_address: "127.0.0.1:8080".parse().unwrap(),
+                    gateway_log_level: "info",
+                    driver_startup: test_driver_startup(&config, file),
+                },
+                shutdown_rx: shutdown_rx.clone(),
+                shared_supervision: &std::sync::OnceLock::new(),
+                detected: crate::DetectedSlot::default(),
+                image_preparation_timeout: Duration::from_mins(30),
+                app_endpoint_resolver: &std::sync::OnceLock::new(),
+                supervisor_recovery_timeout_secs: None,
+                supervisor_pool_limits: openshell_supervisor_control::PoolLimits::default(),
+            };
+            assert_eq!(context.requires_provider_workload_identity(), required);
         }
     }
 

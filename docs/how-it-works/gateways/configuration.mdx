@@ -1752,6 +1752,178 @@ The gateway verifies supervisor JWT-SVIDs with JWT bundles fetched from the
 SPIFFE Workload API, so this validation path does not require gateway access to
 the SPIRE OIDC discovery endpoint or its TLS CA.
 
+### Sandbox identity through the Workload API
+
+Configure `[openshell.gateway.spiffe_workload_identity]` to give each sandbox
+its own SPIFFE identity for provider token grants on Docker, Podman, and
+MicroVM. The sandbox's dedicated supervisor fetches JWT-SVIDs from a Workload
+API Unix socket. The gateway verifies them and makes the OAuth requests. The
+agent never holds the socket, the JWT-SVIDs, or the access token.
+[Dynamic Token Grants](/how-it-works/providers/profiles#dynamic-token-grants)
+describes the grant flow. Kubernetes uses the
+[Broker API mode](#sandbox-identity-through-the-spiffe-broker-api) instead.
+
+#### Enable sandbox identity
+
+Add the table, give the selected driver a Workload API socket, and restart the
+gateway.
+
+```toml
+[openshell.gateway]
+compute_driver = "docker"
+
+[openshell.gateway.gateway_jwt]
+signing_key_path = "/etc/openshell/jwt/signing.pem"
+public_key_path  = "/etc/openshell/jwt/public.pem"
+kid_path         = "/etc/openshell/jwt/kid"
+ttl_secs         = 3600
+
+[openshell.gateway.spiffe_workload_identity]
+spiffe_id_prefix = "spiffe://example.org/openshell"
+workload_api_socket_path = "/run/spire/agent.sock"
+
+[openshell.drivers.docker]
+provider_spiffe_workload_api_socket = "/run/spire/agent.sock"
+```
+
+The mode has these requirements:
+
+- `spiffe_id_prefix` is `spiffe://<trust-domain>`, optionally followed by path
+  segments, with no trailing slash.
+- `workload_api_socket_path` is a Workload API socket in the gateway's
+  filesystem. The gateway reads the JWT trust bundle from it and, for
+  `token_exchange` grants, fetches its own JWT-SVID there.
+- `[openshell.gateway.gateway_jwt]` sets a positive `ttl_secs`. An installation
+  that relies on discovered signing keys has no such table. Add it and point
+  `signing_key_path`, `public_key_path`, and `kid_path` at the discovered
+  `jwt/signing.pem`, `jwt/public.pem`, and `jwt/kid` files. The
+  [full example](#full-example) shows the table.
+- The compute driver is selected explicitly with `compute_driver`,
+  `OPENSHELL_COMPUTE_DRIVER`, or `--compute-driver`. The gateway rejects the
+  table with the Kubernetes driver and with `spiffe_broker`.
+- The Docker, Podman, or MicroVM driver table sets
+  `provider_spiffe_workload_api_socket`. Docker and Podman mount the socket's
+  directory read-only into the supervisor container. MicroVM gives the path to
+  the supervisor on the driver host. A Podman `tcp:` endpoint serves direct
+  supervisor exchanges only.
+- Both sockets are plain absolute paths below a dedicated parent directory.
+  OpenShell rejects a `unix:` or `tcp:` URI and a socket directly under `/`,
+  such as `/agent.sock`.
+- The supervisor reaches the gateway over HTTPS, or over HTTP to a loopback IP
+  address. Without an explicit `grpc_endpoint`, Docker bridge networking and
+  Podman on a host other than Linux need gateway TLS.
+
+[`openshell-gateway config preflight`](#gateway-config-preflight) checks these
+settings without opening either socket. A failure reports
+`category=invalid_provider_workload_identity` and the reason.
+
+At startup the selected driver checks that its supervisor supports the mode.
+Docker and MicroVM also need the driver's socket to exist at that point. Podman
+checks that a supervisor can see the socket each time it creates one. If a
+startup check fails, the driver logs the reason and the gateway stops with
+`did not advertise openshell.compute.provider-workload-identity`. Once the
+gateway runs, `openshell gateway info` lists that capability for the driver.
+
+Creating or starting a sandbox needs only the socket file. It needs no
+registration and does not contact the issuer, which the supervisor first uses
+when the sandbox makes a provider request. A supervisor keeps the grant mode it
+was launched with, so stop and start existing sandboxes after you enable the
+mode.
+
+The mode adds no state on the driver host and nothing to back up. Sandbox
+starts and stops stay idempotent, and gateway shutdown is unchanged.
+
+#### Register identities
+
+Each sandbox has two SPIFFE IDs. Register both with the Workload API issuer for
+that sandbox's supervisor only.
+
+| Identity | SPIFFE ID |
+|---|---|
+| Stable ID | `<spiffe_id_prefix>/gateway/<gateway-id>/sandbox/<sandbox-id>` |
+| Launch ID | `<stable-id>/launch/<generation-id>` |
+
+`<gateway-id>` is `gateway_jwt.gateway_id`, which defaults to `openshell`. It
+is not `[openshell.gateway].name`. `<generation-id>` is the sandbox's runtime
+generation. The gateway assigns a new generation on create, start, resume, and
+automatic restart, and keeps it across a gateway restart. The gateway logs both
+IDs for each launch in the message
+`Configured sandbox SPIFFE identity for provider grants`.
+
+The supervisor requests the stable ID for the provider audience, which is the
+grant's `jwt_svid_audience` or its default. It requests the launch ID for the
+launch audience, `urn:openshell:provider-grants:launch:<generation-id>`. The
+gateway verifies both on every provider request and sends the stable JWT-SVID
+as the OAuth client assertion.
+
+A new generation means a new launch ID. Register the new launch each time the
+generation changes, and retire the previous one. Until you do, provider
+requests from that sandbox fail, so automate registration when sandboxes can
+restart automatically. A start that names a new launch ID replaces the
+sandbox's supervisor, and the gateway refuses a supervisor from an earlier
+launch.
+
+Each runtime gives the issuer different evidence to attest:
+
+- Docker and Podman set the label `openshell.ai/provider-launch-spiffe-id` to
+  the launch ID on the supervisor container. The workload container carries
+  the label with an empty value, so an image or a sandbox template cannot
+  claim a launch. Bind both registrations to the container whose label equals
+  the launch ID. Use an attestor that reads engine labels, such as SPIRE's
+  [Docker workload attestor](https://github.com/spiffe/spire/blob/main/doc/plugin_agent_workloadattestor_docker.md).
+  Whoever controls the engine controls its labels. On rootless Podman that is
+  the account that owns the engine, so use an engine owned by a trusted host
+  account and limit issuance to that account's containers.
+- MicroVM starts every host supervisor as the same user from the same
+  executable, so SPIRE's
+  [Unix selectors](https://github.com/spiffe/spire/blob/main/doc/plugin_agent_workloadattestor_unix.md)
+  match every sandbox's supervisor. Per-sandbox identity on MicroVM needs an
+  external attestor that maps a supervisor process to its sandbox launch. The
+  driver does not provide one.
+
+Configure the OAuth server to trust the SPIFFE issuer and to accept each
+sandbox's stable ID as the client. For `token_exchange`, also authorize the
+gateway's own SPIFFE ID for the intermediate exchange. The gateway makes the
+OAuth requests, so each provider's `token_endpoint` must be reachable from the
+gateway.
+
+#### Verify sandbox identity
+
+Check the deployment before you rely on it. Use a disposable trust domain, the
+attestor you deploy, an OAuth test server that verifies JWT-SVID signatures and
+audiences, and a protected HTTP target.
+
+1. Attach the same provider to two sandboxes and call the target from each.
+   Confirm that the OAuth server sees a different stable ID for each sandbox.
+   At the issuer, confirm that each supervisor receives its stable ID for the
+   provider audience and its launch ID for the launch audience, and that the
+   issuer refuses it the other sandbox's IDs.
+2. Stop and start one sandbox. Confirm that its launch ID changed and that a
+   request fails until you register the new launch. Register it, retire the
+   previous launch, and confirm that the OAuth server sees the same stable ID.
+   Restart the gateway and confirm that the launch ID did not change.
+3. Give the access token a short lifetime so that a later request needs a new
+   one. Then make the gateway, the Workload API, and the OAuth endpoint
+   unreachable, one at a time. Confirm each time that the request fails and
+   that nothing reaches the target. A token in the gateway's cache can cover
+   an OAuth outage. The supervisor and the gateway reuse Workload API results
+   for up to five seconds, so wait that long after you stop the Workload API.
+4. Confirm that the workload's environment, arguments, and mounts contain no
+   Workload API socket, JWT-SVID, or access token.
+
+A missing registration, a JWT-SVID that does not match the sandbox's current
+launch, or an unavailable issuer fails the provider request. The workload
+receives a generic HTTP 502, and OpenShell forwards nothing to the target. The
+sandbox's latest token grant failure gives the code and stage, such as
+`workload_identity_rejected`. See
+[Read Token Grant Failures](/how-it-works/sandboxes/overview#read-token-grant-failures).
+
+#### Turn off sandbox identity
+
+Remove the `[openshell.gateway.spiffe_workload_identity]` table and restart the
+gateway. A supervisor keeps the grant mode it was launched with, so stop and
+start each sandbox. Then retire its registrations.
+
 ### Sandbox identity through the SPIFFE Broker API
 
 For shared-supervisor Kubernetes sandboxes, the gateway can obtain sandbox
@@ -2258,10 +2430,12 @@ gateway's staging directory and rootfs tar sources fail with a
 Set `provider_spiffe_workload_api_socket`, or
 `OPENSHELL_VM_PROVIDER_SPIFFE_WORKLOAD_API_SOCKET`, to the absolute path of a
 Workload API Unix socket on the VM driver host. The driver passes the path to
-each host supervisor for provider token grants. The legacy
-`provider_spiffe_workload_api_tcp_endpoint` and
-`provider_spiffe_allow_guest_tcp` settings have no effect. The driver logs a
-warning when an endpoint is set.
+each host supervisor for provider token grants. Read the MicroVM attestation
+limit in
+[Sandbox identity through the Workload API](#sandbox-identity-through-the-workload-api)
+before you rely on it. The legacy `provider_spiffe_workload_api_tcp_endpoint`
+and `provider_spiffe_allow_guest_tcp` settings have no effect. The driver logs
+a warning when an endpoint is set.
 
 ### Extension Driver
 
@@ -2283,6 +2457,20 @@ compute_driver = "kyma"
 [openshell.drivers.kyma]
 socket_path = "/run/openshell/kyma-compute-driver.sock"
 ```
+
+An extension driver can offer
+[sandbox identity through the Workload API](#sandbox-identity-through-the-workload-api).
+To offer it, the driver does the following:
+
+- Advertises the capability `openshell.compute.provider-workload-identity`.
+- Gives each dedicated supervisor, and not the workload, a Workload API Unix
+  socket. The supervisor reads the path from
+  `OPENSHELL_PROVIDER_SPIFFE_WORKLOAD_API_SOCKET`.
+- Marks the supervisor with the launch ID from its launch bundle, in a form
+  that an issuer can attest. The bundle is the `launch_authentication` JSON,
+  and the launch ID is its `supervisor.provider_launch_spiffe_id` field.
+- Replaces the supervisor when `StartSandbox` carries a bundle that names a
+  different launch ID.
 
 ## Preflight package configuration {#gateway-config-preflight}
 

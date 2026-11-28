@@ -423,7 +423,8 @@ impl openshell_server::ComputeDriverFactory for DockerFactory {
             context.otlp_config(),
             Some(&admission),
         )
-        .with_configure_timeout(context.image_preparation_timeout());
+        .with_configure_timeout(context.image_preparation_timeout())
+        .with_verified_provider_workload_identity(context.requires_provider_workload_identity());
         // Auto-detection already started the driver; configure that process.
         let detected = context.take_detected_driver::<launcher::Started>();
         let endpoint = docker::DOCKER
@@ -488,7 +489,8 @@ impl openshell_server::ComputeDriverFactory for PodmanFactory {
             context.otlp_config(),
             Some(&admission),
         )
-        .with_configure_timeout(context.image_preparation_timeout());
+        .with_configure_timeout(context.image_preparation_timeout())
+        .with_verified_provider_workload_identity(context.requires_provider_workload_identity());
         let endpoint = podman::PODMAN
             .spawn(
                 &plan,
@@ -559,7 +561,8 @@ impl openshell_server::ComputeDriverFactory for VmFactory {
             context.otlp_config(),
             Some(&admission),
         )
-        .with_configure_timeout(context.image_preparation_timeout());
+        .with_configure_timeout(context.image_preparation_timeout())
+        .with_verified_provider_workload_identity(context.requires_provider_workload_identity());
         let endpoint = vm::spawn(&plan, context.gateway_log_level(), &inputs).await?;
         Ok(openshell_server::ComputeDriverInstance::ManagedRemote(
             endpoint,

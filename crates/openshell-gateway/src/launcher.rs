@@ -765,6 +765,7 @@ pub struct ConfigureInputs<'a> {
     pub admission: Option<&'a openshell_core::resource_admission::DriverAdmissionConfig>,
     pub sandbox_runtime_image: Option<String>,
     pub supervisor_image: Option<String>,
+    verified_provider_workload_identity: Option<bool>,
     /// How long the driver has to answer `Configure`.
     pub configure_timeout: Duration,
 }
@@ -790,6 +791,7 @@ impl<'a> ConfigureInputs<'a> {
             sandbox_runtime_image: std::env::var(openshell_core::config::SANDBOX_RUNTIME_IMAGE_ENV)
                 .ok(),
             supervisor_image: std::env::var(openshell_core::config::SUPERVISOR_IMAGE_ENV).ok(),
+            verified_provider_workload_identity: None,
             configure_timeout: DEFAULT_CONFIGURE_TIMEOUT,
         }
     }
@@ -799,6 +801,17 @@ impl<'a> ConfigureInputs<'a> {
     #[must_use]
     pub fn with_configure_timeout(mut self, timeout: Duration) -> Self {
         self.configure_timeout = timeout;
+        self
+    }
+
+    #[cfg(any(
+        feature = "compute-driver-docker",
+        feature = "compute-driver-podman",
+        feature = "compute-driver-vm"
+    ))]
+    #[must_use]
+    pub fn with_verified_provider_workload_identity(mut self, enabled: bool) -> Self {
+        self.verified_provider_workload_identity = Some(enabled);
         self
     }
 
@@ -872,7 +885,7 @@ impl<'a> ConfigureInputs<'a> {
                 .admission
                 .and_then(|policy| serde_json::to_string(policy).ok())
                 .unwrap_or_default(),
-            verified_provider_workload_identity: None,
+            verified_provider_workload_identity: self.verified_provider_workload_identity,
         }
     }
 }

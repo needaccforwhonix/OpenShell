@@ -249,6 +249,8 @@ pub struct GatewayFileSection {
     #[serde(default)]
     pub spiffe_broker: Option<openshell_core::config::SpiffeBrokerConfig>,
     #[serde(default)]
+    pub spiffe_workload_identity: Option<openshell_core::config::SpiffeWorkloadIdentityConfig>,
+    #[serde(default)]
     pub otlp: Option<OtlpConfig>,
     #[serde(default)]
     pub ocsf_log: Option<OcsfLogConfig>,
@@ -1474,20 +1476,23 @@ pub enum ConfigFileError {
     },
 }
 
-const CONFIG_MIGRATION_URL: &str = "https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#migrate-to-schema-version-2";
+const CONFIG_MIGRATION_ADVICE: &str = "migrate it before restarting the gateway: https://docs.nvidia.com/openshell/latest/how-it-works/gateways/configuration#migrate-to-schema-version-2";
 
 /// Stable package-preflight failure with no configuration contents attached.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "gateway config preflight failed: path='{}' category={} detected_version={}; the file was preserved unchanged; migrate it before restarting the gateway: {CONFIG_MIGRATION_URL}",
+    "gateway config preflight failed: path='{}' category={} detected_version={}; the file was preserved unchanged; {}",
     path.display(),
     category,
-    detected_version
+    detected_version,
+    reason.as_deref().unwrap_or(CONFIG_MIGRATION_ADVICE)
 )]
 pub struct ConfigPreflightError {
     path: PathBuf,
     category: &'static str,
     detected_version: String,
+    /// Replaces the migration advice. Fixed text only.
+    reason: Option<String>,
 }
 
 impl ConfigPreflightError {
@@ -1496,6 +1501,15 @@ impl ConfigPreflightError {
             path: path.to_path_buf(),
             category: "malformed",
             detected_version: SCHEMA_VERSION.to_string(),
+            reason: None,
+        }
+    }
+
+    pub(crate) fn invalid_provider_workload_identity(path: &Path, reason: String) -> Self {
+        Self {
+            category: "invalid_provider_workload_identity",
+            reason: Some(reason),
+            ..Self::invalid_current(path)
         }
     }
 
@@ -1824,6 +1838,7 @@ fn preflight_error(
         path: path.to_path_buf(),
         category,
         detected_version,
+        reason: None,
     }
 }
 
@@ -3764,7 +3779,7 @@ ssh_gateway_port = 8080
             assert!(diagnostic.contains(&format!("category={category}")));
             assert!(diagnostic.contains(&format!("detected_version={version}")));
             assert!(diagnostic.contains("the file was preserved unchanged"));
-            assert!(diagnostic.contains(CONFIG_MIGRATION_URL));
+            assert!(diagnostic.contains(CONFIG_MIGRATION_ADVICE));
             assert!(!diagnostic.contains("secret-value"));
             assert!(!format!("{error:?}").contains("secret-value"));
             assert!(std::error::Error::source(&error).is_none());
