@@ -40,7 +40,7 @@ pub use crate::commands::secret::{
 };
 
 use crate::color::Colorize;
-use crate::policy_update::build_policy_update_plan;
+use crate::policy_update::{build_deny_operations, build_policy_update_plan};
 use crate::tls::{
     GrpcClient, TlsOptions, grpc_client, owner_replica, retry_unrouted, routed_to, with_owner_hint,
 };
@@ -6482,6 +6482,39 @@ pub async fn sandbox_policy_set(
     }
 }
 
+/// Denies endpoints on a Cedar sandbox. The gateway stores the denials apart
+/// from the sandbox's policy revisions, so no revision is written to wait for.
+pub async fn sandbox_policy_deny(
+    server: &str,
+    name: &str,
+    deny_endpoints: &[String],
+    binaries: &[String],
+    workspace: &str,
+    tls: &TlsOptions,
+) -> Result<()> {
+    let merge_operations = build_deny_operations(deny_endpoints, binaries)?;
+    let count = merge_operations.len();
+    let mut client = grpc_client(server, tls).await?;
+    let response = client
+        .update_config(UpdateConfigRequest {
+            sandbox: name.to_string(),
+            workspace_scope: Some(openshell_core::proto::workspace_selector(
+                workspace.to_string(),
+            )),
+            merge_operations,
+            ..Default::default()
+        })
+        .await
+        .into_diagnostic()?
+        .into_inner();
+    eprintln!(
+        "{} {count} network denial(s) applied; policy version {} is unchanged",
+        "✓".green().bold(),
+        response.version,
+    );
+    Ok(())
+}
+
 /// Preview or atomically submit explicitly scoped incremental policy operations.
 #[allow(clippy::too_many_arguments)]
 pub async fn sandbox_policy_update(
@@ -6538,8 +6571,8 @@ pub async fn sandbox_policy_update(
     }
     if current.policy.as_ref().is_some_and(SandboxPolicy::is_cedar) {
         return Err(miette!(
-            "incremental policy updates are not available for Cedar policies; edit the Cedar \
-             policy and replace it with `openshell policy set`"
+            "a Cedar policy takes only --deny-endpoint incrementally; to grant access or change \
+             rules, edit the Cedar policy and replace it with `openshell policy set`"
         ));
     }
 

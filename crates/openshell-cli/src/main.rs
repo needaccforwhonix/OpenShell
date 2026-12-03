@@ -2298,6 +2298,19 @@ enum PolicyCommands {
         #[arg(long = "remove-endpoint")]
         remove_endpoints: Vec<String>,
 
+        /// Deny an endpoint on a Cedar sandbox: host:port. Overrides every
+        /// grant, including gateway-wide ones. With --binary, deny only those
+        /// binaries and the processes they launch.
+        #[arg(
+            long = "deny-endpoint",
+            conflicts_with_all = [
+                "add_endpoints", "remove_endpoints", "add_allow", "add_deny",
+                "remove_rules", "rule_name", "any_binary", "endpoint_path",
+                "dry_run", "wait",
+            ]
+        )]
+        deny_endpoints: Vec<String>,
+
         /// Append an allow rule: `host:port[,port...]:METHOD:path_glob`.
         /// List every port on the target endpoint.
         /// Requires --rule-name and the complete --binary list or --any-binary.
@@ -3354,6 +3367,7 @@ async fn run_async() -> Result<()> {
                     name,
                     add_endpoints,
                     remove_endpoints,
+                    deny_endpoints,
                     add_allow,
                     add_deny,
                     remove_rules,
@@ -3366,6 +3380,18 @@ async fn run_async() -> Result<()> {
                     timeout,
                 } => {
                     let name = resolve_sandbox_name(name, &ctx.name, &cli.workspace)?;
+                    if !deny_endpoints.is_empty() {
+                        run::sandbox_policy_deny(
+                            &ctx.endpoint,
+                            &name,
+                            &deny_endpoints,
+                            &binaries,
+                            &cli.workspace,
+                            &tls,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
                     run::sandbox_policy_update(
                         &ctx.endpoint,
                         &name,
@@ -4683,6 +4709,56 @@ mod tests {
         assert!(!any_binary);
         assert_eq!(endpoint_path.as_deref(), Some(""));
         assert_eq!(add_allow, vec!["api.example.com:443,8443:POST:/v1/a:b"]);
+    }
+
+    #[test]
+    fn policy_update_deny_endpoint_takes_binaries_and_nothing_else() {
+        let cli = Cli::try_parse_from([
+            "openshell",
+            "policy",
+            "update",
+            "sandbox-1",
+            "--deny-endpoint",
+            "api.github.com:443",
+            "--binary",
+            "/usr/bin/gh",
+        ])
+        .expect("deny with binaries should parse");
+        let Some(Commands::Policy {
+            command:
+                Some(PolicyCommands::Update {
+                    deny_endpoints,
+                    binaries,
+                    ..
+                }),
+            ..
+        }) = cli.command
+        else {
+            panic!("expected policy update");
+        };
+        assert_eq!(deny_endpoints, vec!["api.github.com:443"]);
+        assert_eq!(binaries, vec!["/usr/bin/gh"]);
+
+        for other in [
+            ["--wait", ""],
+            ["--dry-run", ""],
+            ["--remove-endpoint", "api.github.com:443"],
+            ["--add-endpoint", "api.github.com:443"],
+            ["--rule-name", "api"],
+        ] {
+            let mut args = vec![
+                "openshell",
+                "policy",
+                "update",
+                "--deny-endpoint",
+                "api.github.com:443",
+                other[0],
+            ];
+            if !other[1].is_empty() {
+                args.push(other[1]);
+            }
+            assert!(Cli::try_parse_from(args).is_err(), "{other:?}");
+        }
     }
 
     #[test]

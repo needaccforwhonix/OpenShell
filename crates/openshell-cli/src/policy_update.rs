@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap};
 use miette::{Result, miette};
 use openshell_core::proto::policy_merge_operation;
 use openshell_core::proto::{
-    AddAllowRules, AddDenyRules, AddNetworkRule, L7Allow, L7DenyRule, L7Rule,
+    AddAllowRules, AddDenyRules, AddNetworkRule, DenyNetworkRequests, L7Allow, L7DenyRule, L7Rule,
     L7RuleTarget as ProtoL7RuleTarget, NetworkBinary, NetworkEndpoint, NetworkPolicyRule,
     PolicyMergeOperation, RemoveNetworkEndpoint, RemoveNetworkRule,
 };
@@ -394,6 +394,48 @@ fn parse_l7_rule_spec(flag: &str, spec: &str) -> Result<ParsedL7RuleSpec> {
     })
 }
 
+/// Builds the deny operations of `--deny-endpoint`: one per endpoint, or one
+/// per endpoint and binary when `--binary` limits them.
+///
+/// The gateway decides whether the sandbox takes denials and checks each one.
+pub fn build_deny_operations(
+    deny_endpoints: &[String],
+    binaries: &[String],
+) -> Result<Vec<PolicyMergeOperation>> {
+    if binaries.iter().any(|binary| binary.trim().is_empty()) {
+        return Err(miette!("--binary values must not be empty"));
+    }
+    let mut operations = Vec::new();
+    for spec in deny_endpoints {
+        let parts = spec.split(':').collect::<Vec<_>>();
+        let [host, port] = parts.as_slice() else {
+            return Err(miette!("--deny-endpoint expects host:port, got '{spec}'"));
+        };
+        let host = parse_host("--deny-endpoint", spec, host)?;
+        let port = parse_port("--deny-endpoint", spec, port)?;
+        let scopes: Vec<Option<String>> = if binaries.is_empty() {
+            vec![None]
+        } else {
+            binaries
+                .iter()
+                .map(|binary| Some(binary.trim().to_string()))
+                .collect()
+        };
+        for binary_path in scopes {
+            operations.push(PolicyMergeOperation {
+                operation: Some(policy_merge_operation::Operation::DenyRequests(
+                    DenyNetworkRequests {
+                        host: host.clone(),
+                        port,
+                        binary_path,
+                    },
+                )),
+            });
+        }
+    }
+    Ok(operations)
+}
+
 fn parse_remove_endpoint_spec(spec: &str) -> Result<(String, u32)> {
     let parts = spec.split(':').collect::<Vec<_>>();
     if parts.len() != 2 {
@@ -592,6 +634,51 @@ mod tests {
     };
     use openshell_core::proto::policy_merge_operation::Operation;
     use openshell_policy::{L7BinaryScope, PolicyMergeOp};
+
+    #[test]
+    fn deny_endpoint_builds_one_denial_per_endpoint_and_binary() {
+        let denials = |endpoints: &[&str], binaries: &[&str]| {
+            let endpoints: Vec<String> = endpoints.iter().map(ToString::to_string).collect();
+            let binaries: Vec<String> = binaries.iter().map(ToString::to_string).collect();
+            super::build_deny_operations(&endpoints, &binaries)
+        };
+
+        let every_binary = denials(&["api.github.com:443"], &[]).expect("parses");
+        let [operation] = every_binary.as_slice() else {
+            panic!("one denial expected: {every_binary:?}");
+        };
+        let Some(Operation::DenyRequests(deny)) = &operation.operation else {
+            panic!("deny operation expected: {operation:?}");
+        };
+        assert_eq!(
+            (deny.host.as_str(), deny.port, deny.binary_path.as_deref()),
+            ("api.github.com", 443, None)
+        );
+
+        let scoped = denials(
+            &["api.github.com:443", "pypi.org:443"],
+            &["/usr/bin/gh", "/usr/bin/git"],
+        )
+        .expect("parses");
+        let binaries: Vec<_> = scoped
+            .iter()
+            .map(|operation| match &operation.operation {
+                Some(Operation::DenyRequests(deny)) => deny.binary_path.clone(),
+                other => panic!("deny operation expected: {other:?}"),
+            })
+            .collect();
+        assert_eq!(binaries.len(), 4);
+        assert!(binaries.iter().all(Option::is_some));
+
+        for bad in [
+            "api.github.com",
+            "api.github.com:443:read-only",
+            "api.github.com:x",
+        ] {
+            assert!(denials(&[bad], &[]).is_err(), "{bad}");
+        }
+        assert!(denials(&["api.github.com:443"], &[" "]).is_err());
+    }
 
     #[test]
     fn l7_appends_preserve_literal_binary_paths() {
